@@ -1,0 +1,21 @@
+# Dependencias y compilaciones
+node_modules/
+dist/
+dist-test/
+*.tsbuildinfo
+
+# Configuración local con posibles claves privadas
+.env
+.env.local
+.env.*.local
+
+# Datos de reuniones (solo texto) y certificados locales
+datos/
+certs/
+modelos-whisper/
+
+# Logs y temporales
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db

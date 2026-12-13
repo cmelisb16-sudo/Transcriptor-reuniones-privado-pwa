@@ -1,0 +1,32 @@
+name: Verificación CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  verificar:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Instalar dependencias
+        run: npm ci
+
+      - name: Comprobar tipos TypeScript
+        run: npm run typecheck
+
+      - name: Compilar monorepo y PWA
+        run: npm run build
+
+      - name: Ejecutar pruebas unitarias y de privacidad
+        run: npm test

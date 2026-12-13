@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Transcriptor de Reuniones">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a" />
+      <stop offset="100%" stop-color="#1e293b" />
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#34d399" />
+      <stop offset="100%" stop-color="#059669" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)" />
+  <rect x="116" y="210" width="32" height="92" rx="16" fill="#38bdf8" />
+  <rect x="176" y="150" width="32" height="212" rx="16" fill="url(#accent)" />
+  <rect x="240" y="112" width="32" height="288" rx="16" fill="#f8fafc" />
+  <rect x="304" y="150" width="32" height="212" rx="16" fill="url(#accent)" />
+  <rect x="364" y="210" width="32" height="92" rx="16" fill="#38bdf8" />
+  <circle cx="404" cy="118" r="34" fill="#10b981" />
+  <path d="M390 118l10 10 20-22" fill="none" stroke="#0f172a" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" />
+</svg>
