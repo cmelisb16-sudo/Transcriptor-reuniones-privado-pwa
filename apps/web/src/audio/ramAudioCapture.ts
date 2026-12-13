@@ -1,16 +1,20 @@
 /**
  * Captura micrófono exclusivamente en memoria RAM mediante AudioWorklet,
- * remuestrea a 16 kHz PCM16 mono, aplica detección de actividad vocal (VAD)
- * y envía bloques temporales por callback limpiando cada búfer al instante.
+ * remuestrea a 16 kHz PCM16 mono, aplica detección adaptativa de actividad vocal (VAD)
+ * con recorte de silencios y envía bloques temporales limpios por callback.
  *
  * Nunca crea blobs persistentes ni almacena audio en IndexedDB, localStorage o CacheStorage.
  */
 
 const TARGET_SAMPLE_RATE = 16_000;
-const VAD_RMS_THRESHOLD = 0.006;
-const MAX_CHUNK_MS = 5_000;
-const SILENCE_FLUSH_MS = 1_100;
-const MIN_FLUSH_MS = 380;
+const PRE_ROLL_MAX_SAMPLES = 4_000; // 250 ms en RAM para no cortar la primera sílaba
+const MAX_CHUNK_MS = 9_000;
+const SILENCE_FLUSH_MS = 1_200;
+const MIN_FLUSH_MS = 850;
+const MIN_VOICED_MS = 280;
+const MIN_PEAK_RMS = 0.02;
+const MIN_OVERALL_RMS = 0.009;
+const SILENCE_MARGIN_SAMPLES = 2_560; // 160 ms de margen al recortar silencios
 
 function safeZeroFill(arr: Float32Array | Int16Array): void {
   if (arr.buffer.byteLength > 0) {
@@ -35,10 +39,17 @@ export class RamAudioCapture {
   private paused = false;
   private active = false;
   private dispatchEnabled = true;
+
   private bufferedChunks: Int16Array[] = [];
   private bufferedSamples = 0;
+  private preRollChunks: Int16Array[] = [];
+  private preRollSamples = 0;
+
   private hasSpeechInBuffer = false;
   private trailingSilenceMs = 0;
+  private voicedMs = 0;
+  private peakRms = 0;
+  private noiseFloorRms = 0.005;
 
   private readonly onPcmChunk: (pcm16Buffer: ArrayBuffer) => void;
   private readonly onStatus: (status: CaptureStatus) => void;
@@ -216,6 +227,7 @@ export class RamAudioCapture {
     document.removeEventListener('visibilitychange', this.handleVisibilityChange);
 
     this.flushBufferedAudio();
+    this.clearPreRoll();
 
     if (this.workletNode) {
       this.workletNode.port.onmessage = null;
@@ -242,20 +254,42 @@ export class RamAudioCapture {
 
   private pushResampledFrame(frame: Int16Array, rms: number): void {
     const frameMs = (frame.length / TARGET_SAMPLE_RATE) * 1000;
-    const isVoice = rms >= VAD_RMS_THRESHOLD;
+    const dynamicThreshold = Math.min(0.05, Math.max(0.015, this.noiseFloorRms * 2.6));
+    const isVoice = rms >= dynamicThreshold;
 
-    if (isVoice) {
-      this.hasSpeechInBuffer = true;
-      this.trailingSilenceMs = 0;
-    } else {
-      this.trailingSilenceMs += frameMs;
+    if (!isVoice && rms < dynamicThreshold * 0.9) {
+      const updated = this.noiseFloorRms * 0.95 + rms * 0.05;
+      this.noiseFloorRms = Math.min(0.02, Math.max(0.002, updated));
     }
 
-    if (this.hasSpeechInBuffer || this.bufferedSamples > 0) {
+    if (isVoice) {
+      if (!this.hasSpeechInBuffer && this.preRollChunks.length > 0) {
+        this.bufferedChunks.push(...this.preRollChunks);
+        this.bufferedSamples += this.preRollSamples;
+        this.preRollChunks = [];
+        this.preRollSamples = 0;
+      }
+      this.hasSpeechInBuffer = true;
+      this.trailingSilenceMs = 0;
+      this.voicedMs += frameMs;
+      if (rms > this.peakRms) {
+        this.peakRms = rms;
+      }
+      this.bufferedChunks.push(frame);
+      this.bufferedSamples += frame.length;
+    } else if (this.hasSpeechInBuffer) {
+      this.trailingSilenceMs += frameMs;
       this.bufferedChunks.push(frame);
       this.bufferedSamples += frame.length;
     } else {
-      safeZeroFill(frame);
+      this.preRollChunks.push(frame);
+      this.preRollSamples += frame.length;
+      while (this.preRollSamples > PRE_ROLL_MAX_SAMPLES && this.preRollChunks.length > 0) {
+        const dropped = this.preRollChunks.shift()!;
+        this.preRollSamples -= dropped.length;
+        safeZeroFill(dropped);
+      }
+      return;
     }
 
     const accumulatedMs = (this.bufferedSamples / TARGET_SAMPLE_RATE) * 1000;
@@ -267,14 +301,17 @@ export class RamAudioCapture {
         this.trailingSilenceMs >= SILENCE_FLUSH_MS)
     ) {
       this.flushBufferedAudio();
-    } else if (!this.hasSpeechInBuffer && accumulatedMs >= 1500) {
-      this.clearBuffer();
     }
   }
 
   private flushBufferedAudio(): void {
     const accumulatedMs = (this.bufferedSamples / TARGET_SAMPLE_RATE) * 1000;
-    if (!this.hasSpeechInBuffer || accumulatedMs < MIN_FLUSH_MS) {
+    if (
+      !this.hasSpeechInBuffer ||
+      accumulatedMs < 500 ||
+      this.voicedMs < MIN_VOICED_MS ||
+      this.peakRms < MIN_PEAK_RMS
+    ) {
       this.clearBuffer();
       return;
     }
@@ -291,9 +328,26 @@ export class RamAudioCapture {
     this.bufferedSamples = 0;
     this.hasSpeechInBuffer = false;
     this.trailingSilenceMs = 0;
+    this.voicedMs = 0;
+    this.peakRms = 0;
 
-    const transferCopy = merged.slice();
+    const silenceGate = Math.max(0.01, this.noiseFloorRms * 1.8);
+    const trimmed = trimSilenceInt16(merged, silenceGate, SILENCE_MARGIN_SAMPLES);
     safeZeroFill(merged);
+
+    if (trimmed.length < TARGET_SAMPLE_RATE * 0.5) {
+      safeZeroFill(trimmed);
+      return;
+    }
+
+    const overallRms = computeInt16Rms(trimmed);
+    if (overallRms < MIN_OVERALL_RMS) {
+      safeZeroFill(trimmed);
+      return;
+    }
+
+    const transferCopy = trimmed.slice();
+    safeZeroFill(trimmed);
     this.onPcmChunk(transferCopy.buffer);
   }
 
@@ -305,6 +359,16 @@ export class RamAudioCapture {
     this.bufferedSamples = 0;
     this.hasSpeechInBuffer = false;
     this.trailingSilenceMs = 0;
+    this.voicedMs = 0;
+    this.peakRms = 0;
+  }
+
+  private clearPreRoll(): void {
+    for (const part of this.preRollChunks) {
+      safeZeroFill(part);
+    }
+    this.preRollChunks = [];
+    this.preRollSamples = 0;
   }
 
   private async acquireWakeLock(): Promise<void> {
@@ -354,6 +418,48 @@ function computeRms(samples: Float32Array): number {
     sum += v * v;
   }
   return Math.sqrt(sum / samples.length);
+}
+
+function computeInt16Rms(samples: Int16Array): number {
+  if (samples.length === 0) return 0;
+  let sum = 0;
+  for (let i = 0; i < samples.length; i += 1) {
+    const norm = samples[i]! / 32768;
+    sum += norm * norm;
+  }
+  return Math.sqrt(sum / samples.length);
+}
+
+function trimSilenceInt16(
+  samples: Int16Array,
+  rmsThreshold: number,
+  marginSamples: number,
+): Int16Array {
+  const windowSize = 320; // 20 ms a 16 kHz
+  let firstSpeech = -1;
+  let lastSpeech = -1;
+
+  for (let start = 0; start < samples.length; start += windowSize) {
+    const end = Math.min(samples.length, start + windowSize);
+    let sum = 0;
+    for (let i = start; i < end; i += 1) {
+      const v = samples[i]! / 32768;
+      sum += v * v;
+    }
+    const winRms = Math.sqrt(sum / Math.max(1, end - start));
+    if (winRms >= rmsThreshold) {
+      if (firstSpeech === -1) firstSpeech = start;
+      lastSpeech = end;
+    }
+  }
+
+  if (firstSpeech === -1 || lastSpeech === -1) {
+    return new Int16Array(0);
+  }
+
+  const trimStart = Math.max(0, firstSpeech - marginSamples);
+  const trimEnd = Math.min(samples.length, lastSpeech + marginSamples);
+  return samples.slice(trimStart, trimEnd);
 }
 
 function downsampleTo16kInt16(input: Float32Array, sourceRate: number): Int16Array {

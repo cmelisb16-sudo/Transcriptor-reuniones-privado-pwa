@@ -1,5 +1,5 @@
-import type { ProviderHealth } from '@transcriptor/shared';
-import { pcm16ToWavBuffer, wipeBuffer } from '../../audio/wavInMemory.js';
+import { type ProviderHealth, filterWhisperHallucinations } from '@transcriptor/shared';
+import { inspectPcm16InRam, pcm16ToWavBuffer, wipeBuffer } from '../../audio/wavInMemory.js';
 import type { TranscribeOptions, TranscriptionProvider, TranscriptionResult } from './types.js';
 
 interface WhisperServerJson {
@@ -42,6 +42,7 @@ export class LocalWhisperServerProvider implements TranscriptionProvider {
   }
 
   async transcribePcm16(pcm16: Buffer, options: TranscribeOptions): Promise<TranscriptionResult> {
+    const metrics = inspectPcm16InRam(pcm16);
     const wavBuffer = pcm16ToWavBuffer(pcm16);
 
     try {
@@ -74,22 +75,13 @@ export class LocalWhisperServerProvider implements TranscriptionProvider {
       const contentType = response.headers.get('content-type') ?? '';
       if (contentType.includes('application/json')) {
         const data = (await response.json()) as WhisperServerJson;
-        return { text: cleanWhisperText(data.text ?? '') };
+        return { text: filterWhisperHallucinations(data.text ?? '', metrics) };
       }
 
       const rawText = await response.text();
-      return { text: cleanWhisperText(rawText) };
+      return { text: filterWhisperHallucinations(rawText, metrics) };
     } finally {
       wipeBuffer(wavBuffer);
     }
   }
-}
-
-function cleanWhisperText(raw: string): string {
-  const cleaned = raw.replace(/\s+/g, ' ').trim();
-  // Filtrar artefactos típicos de silencio en Whisper
-  if (/^(\[(silencio|música|ruido|blank_audio)\]|gracias por ver.*|subtítulos.*)$/i.test(cleaned)) {
-    return '';
-  }
-  return cleaned;
 }

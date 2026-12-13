@@ -1,6 +1,6 @@
 // Service Worker minimalista de la PWA compatible con subrutas (GitHub Pages).
 // Regla estricta: nunca intercepta /api/ ni /ws/, ni cachea dominios externos ni audio.
-const CACHE_NAME = 'transcriptor-shell-v3';
+const CACHE_NAME = 'transcriptor-shell-v4';
 const BASE_URL = new URL('./', self.location.href);
 const SHELL_ASSET_URLS = [
   '',

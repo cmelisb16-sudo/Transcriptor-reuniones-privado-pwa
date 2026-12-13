@@ -1,4 +1,4 @@
-import type { BrowserWhisperModelId } from '@transcriptor/shared';
+import { type BrowserWhisperModelId, filterWhisperHallucinations } from '@transcriptor/shared';
 
 type AsrPipelineFn = (
   audio: Float32Array,
@@ -61,16 +61,14 @@ async function detectWebGpu(): Promise<boolean> {
   }
 }
 
-function cleanWhisperText(raw: string): string {
-  const cleaned = raw.replace(/\s+/g, ' ').trim();
-  if (
-    /^(\[(silencio|música|musica|ruido|blank_audio|inaudible)\]|\((silencio|música|musica|ruido|aplausos|risas)\)|gracias por ver.*|subtítulos.*)$/i.test(
-      cleaned,
-    )
-  ) {
-    return '';
+function computeAudioRms(samples: Float32Array): number {
+  if (samples.length === 0) return 0;
+  let sum = 0;
+  for (let i = 0; i < samples.length; i += 1) {
+    const v = samples[i]!;
+    sum += v * v;
   }
-  return cleaned;
+  return Math.sqrt(sum / samples.length);
 }
 
 async function ensureModelLoaded(modelId: BrowserWhisperModelId): Promise<void> {
@@ -182,15 +180,35 @@ self.addEventListener('message', (event: MessageEvent<WorkerInMessage>) => {
         if (!asrPipeline) {
           throw new Error('El modelo Whisper del navegador aún no está cargado.');
         }
+        const durationSec = audio.length / 16_000;
+        const rms = computeAudioRms(audio);
+        if (durationSec < 0.45 || rms < 0.009) {
+          postMsg({
+            tipo: 'resultado',
+            id: msg.id,
+            texto: '',
+          });
+          return;
+        }
+
+        const maxNewTokens = Math.min(160, Math.max(24, Math.ceil(durationSec * 12)));
         const output = await asrPipeline(audio, {
           language: 'spanish',
           task: 'transcribe',
+          return_timestamps: false,
+          do_sample: false,
+          no_repeat_ngram_size: 3,
+          repetition_penalty: 1.15,
+          max_new_tokens: maxNewTokens,
         });
         const rawText = Array.isArray(output) ? (output[0]?.text ?? '') : (output.text ?? '');
         postMsg({
           tipo: 'resultado',
           id: msg.id,
-          texto: cleanWhisperText(rawText),
+          texto: filterWhisperHallucinations(rawText, {
+            rms,
+            durationMs: Math.round(durationSec * 1000),
+          }),
         });
       } catch (err) {
         postMsg({
