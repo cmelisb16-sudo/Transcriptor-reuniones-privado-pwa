@@ -7,10 +7,16 @@
  */
 
 const TARGET_SAMPLE_RATE = 16_000;
-const VAD_RMS_THRESHOLD = 0.012;
+const VAD_RMS_THRESHOLD = 0.006;
 const MAX_CHUNK_MS = 5_000;
 const SILENCE_FLUSH_MS = 1_100;
 const MIN_FLUSH_MS = 380;
+
+function safeZeroFill(arr: Float32Array | Int16Array): void {
+  if (arr.buffer.byteLength > 0) {
+    arr.fill(0);
+  }
+}
 
 export interface CaptureStatus {
   recording: boolean;
@@ -28,6 +34,7 @@ export class RamAudioCapture {
 
   private paused = false;
   private active = false;
+  private dispatchEnabled = true;
   private bufferedChunks: Int16Array[] = [];
   private bufferedSamples = 0;
   private hasSpeechInBuffer = false;
@@ -121,6 +128,9 @@ export class RamAudioCapture {
     });
 
     const ctx = new AudioContext();
+    if (ctx.state === 'suspended') {
+      await ctx.resume().catch(() => undefined);
+    }
     ctx.onstatechange = () => {
       if (this.active && !this.paused && ctx.state === 'suspended') {
         this.wasSuspendedInBackground = true;
@@ -140,16 +150,22 @@ export class RamAudioCapture {
     worklet.port.onmessage = (event: MessageEvent<Float32Array>) => {
       const floatSamples = event.data;
       if (!this.active || this.paused) {
-        floatSamples.fill(0);
+        safeZeroFill(floatSamples);
         return;
       }
 
       const rms = computeRms(floatSamples);
+      if (!this.dispatchEnabled) {
+        safeZeroFill(floatSamples);
+        this.emitStatus(Math.min(1, rms * 18));
+        return;
+      }
+
       const downsampled = downsampleTo16kInt16(floatSamples, ctx.sampleRate);
-      floatSamples.fill(0);
+      safeZeroFill(floatSamples);
 
       this.pushResampledFrame(downsampled, rms);
-      this.emitStatus(Math.min(1, rms * 12));
+      this.emitStatus(Math.min(1, rms * 18));
     };
 
     // Enlazamos a un nodo de ganancia cero para mantener el grafo activo sin eco en altavoces
@@ -171,6 +187,13 @@ export class RamAudioCapture {
     this.emitStatus(0);
   }
 
+  setDispatchEnabled(enabled: boolean): void {
+    this.dispatchEnabled = enabled;
+    if (!enabled) {
+      this.clearBuffer();
+    }
+  }
+
   setPaused(paused: boolean): void {
     if (!this.active) return;
     if (paused && !this.paused) {
@@ -178,6 +201,9 @@ export class RamAudioCapture {
     }
     this.paused = paused;
     if (!paused) {
+      if (this.audioCtx && this.audioCtx.state === 'suspended') {
+        void this.audioCtx.resume().catch(() => undefined);
+      }
       void this.acquireWakeLock();
     }
     this.emitStatus(0);
@@ -229,7 +255,7 @@ export class RamAudioCapture {
       this.bufferedChunks.push(frame);
       this.bufferedSamples += frame.length;
     } else {
-      frame.fill(0);
+      safeZeroFill(frame);
     }
 
     const accumulatedMs = (this.bufferedSamples / TARGET_SAMPLE_RATE) * 1000;
@@ -258,7 +284,7 @@ export class RamAudioCapture {
     for (const part of this.bufferedChunks) {
       merged.set(part, offset);
       offset += part.length;
-      part.fill(0);
+      safeZeroFill(part);
     }
 
     this.bufferedChunks = [];
@@ -267,13 +293,13 @@ export class RamAudioCapture {
     this.trailingSilenceMs = 0;
 
     const transferCopy = merged.slice();
-    merged.fill(0);
+    safeZeroFill(merged);
     this.onPcmChunk(transferCopy.buffer);
   }
 
   private clearBuffer(): void {
     for (const part of this.bufferedChunks) {
-      part.fill(0);
+      safeZeroFill(part);
     }
     this.bufferedChunks = [];
     this.bufferedSamples = 0;

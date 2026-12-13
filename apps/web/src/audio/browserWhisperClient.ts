@@ -107,11 +107,15 @@ export class BrowserWhisperClient {
       for (let i = 0; i < int16.length; i += 1) {
         float32[i] = int16[i]! / 32768;
       }
-      int16.fill(0);
+      if (int16.buffer.byteLength > 0) {
+        int16.fill(0);
+      }
 
       // Ignorar bloques demasiado cortos (< 250 ms)
       if (float32.length < 4000) {
-        float32.fill(0);
+        if (float32.buffer.byteLength > 0) {
+          float32.fill(0);
+        }
         return '';
       }
 

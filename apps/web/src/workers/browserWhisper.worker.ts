@@ -63,7 +63,11 @@ async function detectWebGpu(): Promise<boolean> {
 
 function cleanWhisperText(raw: string): string {
   const cleaned = raw.replace(/\s+/g, ' ').trim();
-  if (/^(\[(silencio|música|musica|ruido|blank_audio|inaudible)\]|gracias por ver.*|subtítulos.*)$/i.test(cleaned)) {
+  if (
+    /^(\[(silencio|música|musica|ruido|blank_audio|inaudible)\]|\((silencio|música|musica|ruido|aplausos|risas)\)|gracias por ver.*|subtítulos.*)$/i.test(
+      cleaned,
+    )
+  ) {
     return '';
   }
   return cleaned;
@@ -112,7 +116,13 @@ async function ensureModelLoaded(modelId: BrowserWhisperModelId): Promise<void> 
   try {
     const loaded = await transformers.pipeline('automatic-speech-recognition', modelId, {
       device: preferredDevice,
-      dtype: 'q8',
+      dtype:
+        preferredDevice === 'webgpu'
+          ? {
+              encoder_model: 'fp32',
+              decoder_model_merged: 'q4',
+            }
+          : 'q8',
       progress_callback: onProgress,
     });
     asrPipeline = loaded as unknown as AsrPipelineFn;
@@ -191,7 +201,9 @@ self.addEventListener('message', (event: MessageEvent<WorkerInMessage>) => {
         });
       } finally {
         // Garantía de privacidad: limpiamos el array temporal de audio inmediatamente
-        audio.fill(0);
+        if (audio.buffer.byteLength > 0) {
+          audio.fill(0);
+        }
       }
     })();
   }

@@ -1,6 +1,6 @@
 // Service Worker minimalista de la PWA compatible con subrutas (GitHub Pages).
 // Regla estricta: nunca intercepta /api/ ni /ws/, ni cachea dominios externos ni audio.
-const CACHE_NAME = 'transcriptor-shell-v2';
+const CACHE_NAME = 'transcriptor-shell-v3';
 const BASE_URL = new URL('./', self.location.href);
 const SHELL_ASSET_URLS = [
   '',
@@ -49,17 +49,16 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // Estrategia network-first para asegurar que el procesador de audio y código actualizado carguen al instante
   event.respondWith(
-    caches.match(request).then(
-      (cached) =>
-        cached ||
-        fetch(request).then((networkResponse) => {
-          if (networkResponse.ok && SHELL_ASSET_URLS.includes(url.href)) {
-            const copy = networkResponse.clone();
-            void caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
-          }
-          return networkResponse;
-        }),
-    ),
+    fetch(request)
+      .then((networkResponse) => {
+        if (networkResponse.ok && SHELL_ASSET_URLS.includes(url.href)) {
+          const copy = networkResponse.clone();
+          void caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+        }
+        return networkResponse;
+      })
+      .catch(() => caches.match(request)),
   );
 });

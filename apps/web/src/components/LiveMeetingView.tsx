@@ -67,12 +67,14 @@ export function LiveMeetingView({
   const [editingSegmentId, setEditingSegmentId] = useState<string | null>(null);
   const [editingSegmentText, setEditingSegmentText] = useState('');
   const [busy, setBusy] = useState(false);
+  const [transcribingCount, setTranscribingCount] = useState(0);
 
   const captureRef = useRef<RamAudioCapture | null>(null);
   const wsRef = useRef<TranscriptionWsClient | null>(null);
   const browserWhisperRef = useRef<BrowserWhisperClient | null>(null);
   const mockBrowserRef = useRef<MockBrowserTranscriber | null>(null);
   const startedAtMsRef = useRef<number>(0);
+  const persistQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   const browserSupport = RamAudioCapture.checkBrowserSupport();
   const isServerMode = systemStatus?.modoEjecucion === 'servidor';
@@ -119,26 +121,35 @@ export function LiveMeetingView({
     });
   };
 
-  const persistLocalTextSegment = async (
+  const persistLocalTextSegment = (
     meetingId: string,
     text: string,
     kind: 'speech' | 'manual' | 'marker' = 'speech',
     markerKind?: MarkerKind,
-  ) => {
+  ): Promise<void> => {
     const clean = text.trim();
-    if (!clean) return;
-    const elapsed = Math.max(0, Date.now() - startedAtMsRef.current);
-    const updated = await dataService.updateMeeting(meetingId, {
-      nuevoSegmento: {
-        text: clean,
-        elapsedMs: elapsed,
-        kind,
-        markerKind,
-      },
+    if (!clean) return Promise.resolve();
+
+    const task = persistQueueRef.current.then(async () => {
+      const elapsed = Math.max(0, Date.now() - startedAtMsRef.current);
+      const updated = await dataService.updateMeeting(meetingId, {
+        nuevoSegmento: {
+          text: clean,
+          elapsedMs: elapsed,
+          kind,
+          markerKind,
+        },
+      });
+      setSegments(updated.segmentos);
+      setActiveMeeting(updated);
+      onMeetingsChanged();
     });
-    setSegments(updated.segmentos);
-    setActiveMeeting(updated);
-    onMeetingsChanged();
+
+    persistQueueRef.current = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    return task;
   };
 
   const connectWsForMeeting = async (meetingId: string, provider: AsrProviderId) => {
@@ -180,30 +191,12 @@ export function LiveMeetingView({
       setSegments(created.segmentos);
       setElapsedMs(0);
 
-      if (asrProvider === 'browser-whisper' && withMicrophone) {
-        const client = new BrowserWhisperClient();
-        browserWhisperRef.current = client;
-        setStatusNotice({
-          level: 'info',
-          text: 'Preparando Whisper en este navegador (sin enviar tu voz a ningún servidor)...',
-        });
-        const loaded = await client.loadModel(browserModelId, setModelProgress);
-        setStatusNotice({
-          level: 'info',
-          text: `Whisper listo en tu navegador (${loaded.dispositivo === 'webgpu' ? 'WebGPU' : 'WebAssembly'}). Audio solo en RAM.`,
-        });
-      } else if (asrProvider === 'mock') {
-        mockBrowserRef.current = new MockBrowserTranscriber();
-      }
-
-      if (isServerMode && asrProvider === 'whisper-local') {
-        await connectWsForMeeting(created.metadatos.id, asrProvider);
-      }
-
       if (withMicrophone) {
+        // Iniciamos primero el micrófono dentro del gesto del usuario para no perder permisos en móvil
         const capture = new RamAudioCapture({
           onPcmChunk: (pcm16Buffer) => {
             if (asrProvider === 'browser-whisper' && browserWhisperRef.current) {
+              setTranscribingCount((c) => c + 1);
               void browserWhisperRef.current
                 .transcribePcm16(pcm16Buffer)
                 .then((text) => persistLocalTextSegment(created.metadatos.id, text, 'speech'))
@@ -215,6 +208,9 @@ export function LiveMeetingView({
                         ? err.message
                         : 'Error transcribiendo el fragmento en el navegador.',
                   });
+                })
+                .finally(() => {
+                  setTranscribingCount((c) => Math.max(0, c - 1));
                 });
               return;
             }
@@ -237,17 +233,45 @@ export function LiveMeetingView({
             setStatusNotice({ level: 'aviso', text: warning });
           },
         });
+
+        capture.setDispatchEnabled(asrProvider !== 'browser-whisper');
         await capture.start();
         captureRef.current = capture;
         setMicActive(true);
 
-        if (asrProvider !== 'browser-whisper') {
+        if (asrProvider === 'browser-whisper') {
+          const client = new BrowserWhisperClient();
+          browserWhisperRef.current = client;
           setStatusNotice({
             level: 'info',
-            text: 'Transcripción en vivo iniciada. El audio se procesa solo en RAM y nunca se guarda.',
+            text: 'Micrófono activo. Preparando Whisper en este navegador (sin enviar tu voz a ningún servidor)...',
+          });
+          const loaded = await client.loadModel(browserModelId, setModelProgress);
+          capture.setDispatchEnabled(true);
+          setStatusNotice({
+            level: 'info',
+            text: `Escuchando y transcribiendo en vivo en español (${loaded.dispositivo === 'webgpu' ? 'WebGPU' : 'WebAssembly'}). Audio solo en RAM.`,
+          });
+        } else if (asrProvider === 'mock') {
+          mockBrowserRef.current = new MockBrowserTranscriber();
+          setStatusNotice({
+            level: 'info',
+            text: 'Transcripción simulada en vivo iniciada. El audio se procesa solo en RAM y nunca se guarda.',
+          });
+        } else if (isServerMode && asrProvider === 'whisper-local') {
+          await connectWsForMeeting(created.metadatos.id, asrProvider);
+          setStatusNotice({
+            level: 'info',
+            text: 'Transcripción en vivo iniciada con servidor local. Audio solo en RAM.',
           });
         }
       } else {
+        if (asrProvider === 'mock') {
+          mockBrowserRef.current = new MockBrowserTranscriber();
+        }
+        if (isServerMode && asrProvider === 'whisper-local') {
+          await connectWsForMeeting(created.metadatos.id, asrProvider);
+        }
         setMicActive(false);
         setStatusNotice({
           level: 'info',
@@ -264,6 +288,7 @@ export function LiveMeetingView({
       browserWhisperRef.current?.dispose();
       browserWhisperRef.current = null;
       setMicActive(false);
+      setActiveMeeting(null);
       setStatusNotice({
         level: 'error',
         text: (err as Error).message || 'No se pudo iniciar la reunión.',
@@ -295,7 +320,7 @@ export function LiveMeetingView({
 
     if (wsRef.current) {
       wsRef.current.sendPcmChunk(pcm.buffer);
-      pcm.fill(0);
+      if (pcm.buffer.byteLength > 0) pcm.fill(0);
       return;
     }
 
@@ -303,7 +328,7 @@ export function LiveMeetingView({
       mockBrowserRef.current = new MockBrowserTranscriber();
     }
     const text = mockBrowserRef.current.transcribePcm16(pcm.buffer);
-    pcm.fill(0);
+    if (pcm.buffer.byteLength > 0) pcm.fill(0);
     await persistLocalTextSegment(activeMeeting.metadatos.id, text, 'speech');
   };
 
@@ -586,9 +611,11 @@ export function LiveMeetingView({
                 />
               </div>
               <span className="badge badge-neutral">
-                {captureStatus.wakeLockActive
-                  ? 'Pantalla activa (Wake Lock)'
-                  : `Motor: ${activeMeeting.metadatos.proveedorAsr}`}
+                {transcribingCount > 0
+                  ? 'Transcribiendo fragmento en RAM...'
+                  : captureStatus.wakeLockActive
+                    ? 'Pantalla activa (Wake Lock)'
+                    : `Motor: ${activeMeeting.metadatos.proveedorAsr}`}
               </span>
             </div>
 
